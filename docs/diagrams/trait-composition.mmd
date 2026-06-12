@@ -1,0 +1,283 @@
+<!--
+trait-composition.mmd — Kernel trait composition.
+
+This diagram shows how the 4 existing kernel traits (Provider, Channel,
+Tool, Memory) and the 6 new Phase 1 traits (LearningHook, SkillStore,
+ContextProvider, HookHandler, Scheduler, UserProfile) compose with the
+Runtime and with each other. The Runtime owns one of each trait as a
+Box<dyn Trait> or Arc<dyn Trait> field; the 4 existing traits are
+mandatory (* composition, "1") and the 6 new traits are optional
+(o composition, "0..1" / "0..N"). The Host constructs the Runtime via
+RuntimeBuilder, which wires the host's chosen impls (default impls
+shown) into the Runtime's fields.
+
+This is the composition companion to
+docs/diagrams/learning-loop-lifecycle.mmd, which shows the per-turn /
+per-idle lifecycle of the LearningHook.
+
+Source-of-truth (every claim is anchored to a real file:line):
+
+  - Kernel ABI surface (the 4 existing traits):
+      docs/architecture.md:117-264
+  - Runtime struct fields (Box<dyn Trait> / Arc<dyn Memory>):
+      docs/architecture.md:318-328
+  - RuntimeBuilder API surface:
+      docs/architecture.md:290-302
+  - Default impls for the 4 existing traits:
+      docs/architecture.md:553-691
+  - 6 Phase 1 trait surfaces:
+      crates/api/src/learning.rs:90-128
+      crates/api/src/skills.rs:126-176, 195-288
+      crates/api/src/context.rs:230-291
+      crates/api/src/hooks.rs:135-261, 279-323
+      crates/api/src/scheduler.rs:323-434
+      crates/api/src/user_profile.rs:64-103
+  - One-page ABI summaries for the new traits:
+      docs/abi/learning.md:45-113
+      docs/abi/hooks.md:75-260
+      docs/abi/context.md:47-130
+  - Default impls (6 new):
+      BackgroundReview  — docs/abi/learning.md:147-150
+      FilesystemSkillStore — skills default, see skills.rs:212-219
+      BootstrapContextProvider — docs/abi/context.md:184-189
+      CommandLoggerHook — docs/abi/hooks.md:250-251
+      InMemoryScheduler — scheduler default
+      MemoryBackedUserProfile — user_profile.rs:46-47
+  - Companion diagram (per-turn lifecycle):
+      docs/diagrams/learning-loop-lifecycle.mmd
+
+Cardinality table (mirrors the arrows inside the classDiagram):
+
+  | Trait          | Composition | Cardinality | Default impl                 |
+  |----------------|-------------|-------------|------------------------------|
+  | Provider       | * (mandatory) | 1          | OpenAiCompatibleProvider     |
+  | Channel        | * (mandatory) | 1          | CliChannel (or WebhookChannel) |
+  | Tool           | * (mandatory) | 0..N       | EchoTool                     |
+  | Memory         | * (mandatory) | 1          | InMemoryBackend / NoopMemory |
+  | LearningHook   | o (optional)  | 0..1       | BackgroundReview (or no-op)  |
+  | SkillStore     | o (optional)  | 0..1       | FilesystemSkillStore         |
+  | ContextProvider| o (optional)  | 0..N       | BootstrapContextProvider     |
+  | HookHandler    | o (optional)  | 0..N       | CommandLoggerHook            |
+  | Scheduler      | o (optional)  | 0..1       | InMemoryScheduler (or no-op) |
+  | UserProfile    | o (optional)  | 0..1       | MemoryBackedUserProfile      |
+-->
+```mermaid
+classDiagram
+    direction LR
+
+    %% ============================================================
+    %%  Host & builder
+    %% ============================================================
+    class Host {
+        <<external>>
+        +app_config Config
+        +main() Result
+    }
+
+    class RuntimeBuilder {
+        +provider(p Box~dyn Provider~) Self$
+        +channel(c Box~dyn Channel~) Self$
+        +tool(t Box~dyn Tool~) Self$
+        +memory(m Arc~dyn Memory~) Self$
+        +learning_hook(h Box~dyn LearningHook~) Self$
+        +skill_store(s Box~dyn SkillStore~) Self$
+        +context_provider(c Box~dyn ContextProvider~) Self$
+        +hook(h Box~dyn HookHandler~) Self$
+        +scheduler(s Box~dyn Scheduler~) Self$
+        +user_profile(u Box~dyn UserProfile~) Self$
+        +build() Result~Runtime~
+    }
+
+    %% ============================================================
+    %%  Runtime (the central orchestrator)
+    %% ============================================================
+    class Runtime {
+        -provider Box~dyn Provider~
+        -channel Option~Box~dyn Channel~~~
+        -tools HashMap~String, Box~dyn Tool~~~
+        -memory Arc~dyn Memory~
+        -learning_hook Option~Box~dyn LearningHook~~~
+        -skill_store Option~Box~dyn SkillStore~~~
+        -context_providers Vec~Box~dyn ContextProvider~~~
+        -hooks Vec~Box~dyn HookHandler~~~
+        -scheduler Option~Box~dyn Scheduler~~~
+        -user_profile Option~Box~dyn UserProfile~~~
+        +chat(msg) Result~String~
+        +chat_session(s, msg) Result~String~
+        +run() Result
+        +cancel() void
+    }
+
+    %% ============================================================
+    %%  4 existing kernel traits (mandatory composition)
+    %% ============================================================
+    class Provider {
+        <<trait>>
+        +name() String
+        +chat(req) Result~ChatResponse~
+    }
+
+    class Channel {
+        <<trait>>
+        +name() String
+        +send(msg) Result
+    }
+
+    class Tool {
+        <<trait>>
+        +name() String
+        +execute(args) Result~ToolResult~
+    }
+
+    class Memory {
+        <<trait>>
+        +name() String
+        +recall(q) Result~Vec~MemoryEntry~~~
+    }
+
+    %% ============================================================
+    %%  6 new Phase 1 traits (optional composition)
+    %% ============================================================
+    class LearningHook {
+        <<trait>>
+        +on_turn_complete(turn) Result
+        +on_idle(duration) Result
+    }
+
+    class SkillStore {
+        <<trait>>
+        +get(name) Result~Option~Box~dyn Skill~~~~
+        +list(p, s) Result~Vec~Box~dyn Skill~~~
+    }
+
+    class ContextProvider {
+        <<trait>>
+        +priority() i32
+        +name() String
+        +provide_context(req) Result~Vec~ContextBlock~~
+    }
+
+    class HookHandler {
+        <<trait>>
+        +name() String
+        +priority() i32
+        +on_tool_call(name, ok, ms) void
+    }
+
+    class Scheduler {
+        <<trait>>
+        +name() String
+        +tick(now) Result~Vec~JobId~~
+    }
+
+    class UserProfile {
+        <<trait>>
+        +name() String
+        +load_snapshot() Result~ProfileSnapshot~
+    }
+
+    %% ============================================================
+    %%  Default impls — existing 4
+    %% ============================================================
+    class OpenAiCompatibleProvider {
+        -client reqwest_Client
+        -api_key String
+        -base_url String
+        -model String
+    }
+
+    class CliChannel {
+        -stdin BufReader
+    }
+
+    class EchoTool {
+    }
+
+    class InMemoryBackend {
+        -entries RwLock~Vec~MemoryEntry~~~
+    }
+
+    class NoopMemory {
+        <<opt-out>>
+    }
+
+    %% ============================================================
+    %%  Default impls — 6 new Phase 1
+    %% ============================================================
+    class BackgroundReview {
+        -nudge NudgeConfig
+        -consolidation ConsolidationConfig
+    }
+
+    class FilesystemSkillStore {
+        -root PathBuf
+    }
+
+    class BootstrapContextProvider {
+        -root PathBuf
+        -priority i32
+    }
+
+    class CommandLoggerHook {
+        -priority i32
+    }
+
+    class InMemoryScheduler {
+        -jobs RwLock~Vec~ScheduledJob~~~
+    }
+
+    class MemoryBackedUserProfile {
+        -memory Arc~dyn Memory~
+        -prefix String
+    }
+
+    %% ============================================================
+    %%  Construction: Host → RuntimeBuilder → Runtime
+    %% ============================================================
+    Host ..> RuntimeBuilder : constructs
+    Host --> Runtime : owns lifetime
+    RuntimeBuilder ..> Runtime : build() returns
+
+    %% ============================================================
+    %%  Mandatory composition (existing 4 — * with cardinality)
+    %% ============================================================
+    Runtime "1" *-- "1" Provider : Box dyn
+    Runtime "1" *-- "1" Channel : Option Box dyn
+    Runtime "1" *-- "0..N" Tool : HashMap name →
+    Runtime "1" *-- "1" Memory : Arc dyn
+
+    %% ============================================================
+    %%  Optional composition (new 6 — o with cardinality)
+    %% ============================================================
+    Runtime "1" o-- "0..1" LearningHook : Option Box dyn
+    Runtime "1" o-- "0..1" SkillStore : Option Box dyn
+    Runtime "1" o-- "0..N" ContextProvider : Vec Box dyn
+    Runtime "1" o-- "0..N" HookHandler : Vec Box dyn
+    Runtime "1" o-- "0..1" Scheduler : Option Box dyn
+    Runtime "1" o-- "0..1" UserProfile : Option Box dyn
+
+    %% ============================================================
+    %%  Default impls realize their traits (<|..)
+    %% ============================================================
+    Provider <|.. OpenAiCompatibleProvider
+    Channel <|.. CliChannel
+    Tool <|.. EchoTool
+    Memory <|.. InMemoryBackend
+    Memory <|.. NoopMemory : opt-out
+    LearningHook <|.. BackgroundReview
+    SkillStore <|.. FilesystemSkillStore
+    ContextProvider <|.. BootstrapContextProvider
+    HookHandler <|.. CommandLoggerHook
+    Scheduler <|.. InMemoryScheduler
+    UserProfile <|.. MemoryBackedUserProfile
+
+    %% ============================================================
+    %%  Cross-trait wiring (new Phase 1 only)
+    %% ============================================================
+    UserProfile ..> Memory : wraps Arc dyn
+    ContextProvider ..> Memory : reads context
+    LearningHook ..> SkillStore : curator reads/writes
+    LearningHook ..> UserProfile : nudges extraction
+    HookHandler ..> Channel : fires on_message_sent
+    Scheduler ..> Runtime : host tick() returns JobId
+```

@@ -1,0 +1,138 @@
+<!--
+learning-loop-lifecycle.mmd — Self-improvement learning loop lifecycle.
+
+This diagram traces how a single user turn flows through the agent loop,
+how the LearningHook may fork a background review agent to author or
+update a skill, and how the curator on idle consolidates the skill
+collection. It is the lifecycle companion to docs/abi/learning.md and
+docs/abi/skills.md.
+
+Source-of-truth (every claim is anchored to a real file:line):
+
+  - Agent loop kernel:
+      zeroclaw/crates/zeroclaw-runtime/src/agent/loop_.rs
+      docs/architecture.md §4.2 (Agent Loop)
+  - LearningHook trait surface (on_turn_complete, on_idle):
+      crates/api/src/learning.rs:106,125
+  - SkillStore trait surface (create, edit, delete, set_pinned, ...):
+      crates/api/src/skills.rs:213,227,238,248,287
+  - SkillProvenance / SkillState enums (Agent vs User, Active→Stale→Archived):
+      crates/api/src/learning.rs:311,335
+  - Background review fork (shares provider, sets write_origin=Agent,
+    run with restricted tool whitelist, max_iterations as documented):
+      hermes-agent/agent/background_review.py:327-570
+  - Curator orchestrator (auto-transitions, LLM consolidation, archive move,
+    .curator_state persistence):
+      hermes-agent/agent/curator.py:1407-1835
+  - Skill-usage sidecar (state machine, prune_builtins, curation eligibility,
+    PROTECTED_BUILTIN_SKILLS):
+      hermes-agent/tools/skill_usage.py:53-78, 242-260, 415-454
+  - Provenance enforcement — only background-review callers mark a skill
+    agent-created:
+      hermes-agent/tools/skill_manager_tool.py:971-976
+  - Nudge intervals that gate when the review fork fires (default 10):
+      hermes-agent/agent/agent_init.py:1110,1230
+  - ConsolidationConfig defaults (interval_hours=168, min_idle_hours=2):
+      crates/api/src/learning.rs:239,243,268-269
+-->
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as User (human)
+    participant Host as Host (event loop owner)
+    participant Runtime as Agent Loop (Runtime)
+    participant Provider as Provider (LLM)
+    participant Hook as LearningHook (trait impl)
+    participant Review as Review Agent (forked AIAgent)
+    participant Store as SkillStore (trait impl)
+    participant Usage as SkillUsage (.usage.json sidecar)
+    participant Curator as Curator (orchestrator)
+
+    Note over User,Host: 1. A user turn enters the agent loop.
+    User->>Host: submit turn
+    Host->>Runtime: turn(user_message)
+
+    Note over Runtime,Provider: 2. Agent loop runs the LLM and dispatches tools.
+    loop while tool_calls or iteration_budget remains
+        Runtime->>Provider: chat_completions.create(messages, tools)
+        Provider-->>Runtime: tool_calls / content
+    end
+
+    Runtime-->>Host: final response
+    Host-->>User: deliver final response
+
+    Note over Runtime,Hook: 3. Runtime fires on_turn_complete on the LearningHook.
+    Runtime->>Hook: on_turn_complete(turn)
+
+    alt iters_since_skill < nudge_interval (default 10, agent_init.py:1110,1230)
+        Note over Hook: Below threshold — no fork. Hook returns Ok(()).
+        Hook-->>Runtime: Ok(())
+    else threshold hit
+        Note over Hook,Review: 4. Hook forks a review agent on a daemon thread.<br/>Shares parent provider/model/api_key/base_url<br/>(background_review.py:402-416).<br/>Sets _memory_write_origin="background_review",<br/>max_iterations=5, skip_memory=True,<br/>tool whitelist = {memory, skills}.
+        Hook->>Review: fork(provider, write_origin=Agent, max_iterations=5)
+        activate Review
+
+        Review->>Provider: chat_completions.create (review prompt)
+        Provider-->>Review: tool_calls
+
+        Review->>Provider: chat_completions.create (continue)
+        Provider-->>Review: final
+        deactivate Review
+
+        Note over Review,Store: 5. PROVENANCE ENFORCEMENT (skill_manager_tool.py:971-976):<br/>skill_manage(create) sets provenance=Agent ONLY when<br/>is_background_review() == true. Foreground creates<br/>from the user-facing turn are provenance=User and<br/>the curator must never touch them.
+        Review->>Store: skill_manage.create(name, body)
+        Store->>Usage: mark_agent_created(name)
+        Store-->>Review: Ok(SkillEntry { provenance: Agent, state: Active })
+
+        Hook-->>Runtime: Ok(())
+        Host-->>User: "Self-improvement review: created <name>"
+    end
+
+    Note over User,Curator: ... 168 hours of idle pass ...<br/>(ConsolidationConfig.interval_hours = 168, learning.rs:268-269)
+
+    Note over Host,Hook: 6. Runtime fires on_idle on the LearningHook.
+    Host->>Hook: on_idle(idle_duration)
+
+    alt idle_duration < min_idle_hours (default 2)
+        Note over Hook: Below idle gate — curator does not run.
+        Hook-->>Host: Ok(())
+    else idle gate + interval gate pass
+        Hook->>Curator: maybe_run_curator()
+        activate Curator
+
+        Note over Curator,Usage: 7. Pure auto-transition walk — no LLM, no network.<br/>Moves skills Active→Stale→Archived based on<br/>time-since-use vs stale_after_days / archive_after_days<br/>(skill_usage.py:53-55, curator.py:255-310).
+        Curator->>Usage: apply_automatic_transitions(now)
+        Usage->>Usage: walk state Active → Stale → Archived
+        Usage-->>Curator: counts { marked_stale, archived, reactivated }
+
+        Note over Curator: 8. Persist .curator_state BEFORE the LLM pass<br/>so a crash mid-review still records the run.
+        Curator->>Curator: save_state({ last_run_at, run_count, last_run_summary })
+
+        Note over Curator,Review: 9. Curator spawns an LLM consolidation fork.<br/>Provider/model resolved from auxiliary.curator slot.<br/>max_iterations=9999, skip_memory=True,<br/>_memory_nudge_interval=0, _skill_nudge_interval=0<br/>(curator must never spawn its own review).
+        Curator->>Review: fork(provider, max_iterations=9999, skip_memory=True)
+        activate Review
+
+        Review->>Provider: chat_completions.create (CURATOR_REVIEW_PROMPT)
+        loop consolidate overlapping candidates
+            Review->>Provider: chat_completions.create
+            Provider-->>Review: tool_calls
+            Review->>Store: skill_manage.edit(umbrella_name, merged_body)
+            Store-->>Review: Ok(...)
+        end
+        Review->>Provider: chat_completions.create (finalize)
+        Provider-->>Review: final + tool_calls
+        deactivate Review
+
+        Note over Curator,Store: 10. NEVER DELETE — hard rule.<br/>Max destructive action is archive: MOVE (not unlink)<br/>the skill to ~/.hermes/skills/.archive/ (skill_usage.py:125-126).<br/>Pinned + protected built-ins (e.g. "plan")<br/>are exempt from every auto-transition and the LLM pass.
+        Curator->>Store: archive_skill(umbrella) → move to .archive/
+        Store-->>Curator: Ok(archived)
+
+        Note over Curator: 11. Finalize .curator_state with run duration + summary.
+        Curator->>Curator: save_state({ last_run_duration_seconds, last_run_summary })
+        deactivate Curator
+
+        Curator-->>Hook: on_summary("curator: N marked stale, M archived; llm: ...")
+        Hook-->>Host: status callback
+        Host-->>User: surface curator summary
+    end
+```
